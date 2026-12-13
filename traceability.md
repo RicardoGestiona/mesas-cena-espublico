@@ -66,3 +66,9 @@
 - El parser acepta el CSV de Excel en español: `;` o `,` detectado por la cabecera, comillas RFC 4180 y filas vacías `;;;;`. Rechaza ficheros que no son UTF-8 (`U+FFFD`), que antes habrían publicado nombres corruptos sin dar error.
 - `--dry-run` (`validateSeating`) lista todos los errores (línea + regla, sin valores) sin escribir en ningún almacén. Verificado con los 500 sintéticos: 500/50 sin errores; con `;`, comillas y un email roto → 1 error y exit 1.
 - Diseño y plan en `docs/superpowers/`.
+
+## 2026-12-13 — Endurecimiento de seguridad (informe AURA)
+- SEC-003: el limitador falla cerrado si `@upstash/ratelimit` agota el `timeout` (la librería devuelve `success: true` sin contar). Timeout explícito de 5 s y log `rate_limit.timeout` sin datos personales.
+- SEC-004: el cuerpo de `/api/lookup` se lee por streaming con tope `MAX_BODY_BYTES` antes de acumularlo; un `Content-Length` excesivo se rechaza sin leer y el stream se cancela al superar el tope. Respuesta: el `not_found` uniforme.
+- SEC-002: sin cambio de código; Vercel sobrescribe `X-Forwarded-For`, así que la clave por IP no es falsificable. Comentario actualizado.
+- Verificado: 103 tests, lint y typecheck en verde.

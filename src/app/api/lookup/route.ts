@@ -28,8 +28,35 @@ function rejectionReason(request: Request): "content_type" | "cross_site" | null
 }
 
 function clientKey(request: Request): string {
-  // On Vercel, x-forwarded-for is set by the platform; first entry is the client.
+  // Vercel overwrites x-forwarded-for and does not forward external IPs, to prevent
+  // spoofing (https://vercel.com/docs/headers/request-headers#x-forwarded-for).
   return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+}
+
+/**
+ * Reads at most MAX_BODY_BYTES without buffering the rest: a declared oversized
+ * Content-Length is rejected unread, and the stream is cancelled as soon as the
+ * cap is crossed (covers chunked bodies and lying Content-Length). Returns null
+ * when the body is too large; the caller treats it like any other invalid body.
+ */
+async function readCappedBody(request: Request): Promise<string | null> {
+  if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) return null;
+  if (!request.body) return "";
+
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    bytes += value.byteLength;
+    if (bytes > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
 }
 
 async function respond(startedAt: number, body: ApiBody, status: number): Promise<Response> {
@@ -56,9 +83,9 @@ export async function POST(request: Request): Promise<Response> {
       return respond(startedAt, { status: "rate_limited" }, 429);
     }
 
-    const raw = await request.text();
+    const raw = await readCappedBody(request);
     let json: unknown = null;
-    if (raw.length <= MAX_BODY_BYTES) {
+    if (raw !== null) {
       try {
         json = JSON.parse(raw);
       } catch {

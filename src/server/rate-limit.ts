@@ -2,26 +2,37 @@ import "server-only";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 import { redisClient, serverEnv } from "./env";
+import { logger } from "./logger";
+
+/** Library default, made explicit: after this, `limit()` resolves instead of waiting for Redis. */
+const RATE_LIMIT_TIMEOUT_MS = 5_000;
 
 export interface RateLimiter {
   /** Returns true if the request identified by `key` is allowed. */
   allow(key: string): Promise<boolean>;
 }
 
-class UpstashRateLimiter implements RateLimiter {
+export class UpstashRateLimiter implements RateLimiter {
   private readonly limiter: Ratelimit;
 
-  constructor(redis: Redis, perMinute: number) {
+  constructor(redis: Redis, perMinute: number, timeoutMs: number = RATE_LIMIT_TIMEOUT_MS) {
     this.limiter = new Ratelimit({
       redis,
       limiter: Ratelimit.slidingWindow(perMinute, "1 m"),
       // Must match the `mesas-ratelimit` ACL key pattern (~rl:lookup:*).
       prefix: "rl:lookup",
+      timeout: timeoutMs,
     });
   }
 
   async allow(key: string): Promise<boolean> {
-    const { success } = await this.limiter.limit(key);
+    const { success, reason } = await this.limiter.limit(key);
+    // On timeout the library resolves `success: true` without counting the request.
+    // Fail closed: an unreachable limiter must not leave the lookup unthrottled.
+    if (reason === "timeout") {
+      logger.warn("rate_limit.timeout");
+      return false;
+    }
     return success;
   }
 }
