@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Redis } from "@upstash/redis";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hmacEmail } from "@/server/crypto";
 import { TEST_DOMAINS, TEST_PEPPER, writeHashedSeating } from "./helpers";
 
@@ -173,6 +174,56 @@ describe("POST /api/lookup", () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toStrictEqual({ status: "error" });
     expect(errors.join("\n")).not.toContain("/nonexistent");
+  });
+
+  describe("rate limiter outage", () => {
+    afterEach(() => {
+      vi.doUnmock("@/server/rate-limit");
+    });
+
+    /** Route wired to the real UpstashRateLimiter over a Redis double whose `evalsha` behaves as given. */
+    async function loadRouteWithRedis(evalsha: () => Promise<unknown>): Promise<PostHandler> {
+      vi.doMock("@/server/rate-limit", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("@/server/rate-limit")>();
+        const redis = { evalsha, eval: evalsha } as unknown as Redis;
+        const limiter = new actual.UpstashRateLimiter(redis, 3, 20);
+        return { ...actual, rateLimiter: () => limiter };
+      });
+      return loadRoute();
+    }
+
+    async function outageResponse(evalsha: () => Promise<unknown>) {
+      POST = await loadRouteWithRedis(evalsha);
+      const lines: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
+      vi.spyOn(console, "error").mockImplementation((line: unknown) => void lines.push(String(line)));
+      const startedAt = performance.now();
+      const response = await POST(request(lookup(LUCIA), "192.0.2.66"));
+      return { response, elapsed: performance.now() - startedAt, lines };
+    }
+
+    it("answers 503 error (not 429, not 200) when the limiter times out", async () => {
+      const { response, elapsed, lines } = await outageResponse(() => new Promise<never>(() => undefined));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toStrictEqual({ status: "error" });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(elapsed).toBeGreaterThanOrEqual(MIN_RESPONSE_MS - 5);
+      const events = lines.map((l) => (JSON.parse(l) as { event: string }).event);
+      expect(events).toContain("lookup.unavailable");
+      expect(events).not.toContain("lookup.rate_limited");
+      expect(lines.join("\n")).not.toContain("192.0.2.66");
+    });
+
+    it("answers an error status (not 429, not 200) when Redis rejects the limiter call", async () => {
+      const { response, lines } = await outageResponse(async () => {
+        throw new Error("NOPERM this user has no permissions to run the 'evalsha' command");
+      });
+      expect(response.status).not.toBe(200);
+      expect(response.status).not.toBe(429);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toStrictEqual({ status: "error" });
+      expect(lines.join("\n")).not.toContain("192.0.2.66");
+    });
   });
 
 

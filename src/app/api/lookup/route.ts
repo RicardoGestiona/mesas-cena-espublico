@@ -3,7 +3,7 @@ import { ConfigError } from "@/server/env";
 import { logger } from "@/server/logger";
 import { LookupRequestSchema } from "@/lib/lookup-request";
 import { lookupTable, type LookupResult } from "@/server/lookup";
-import { rateLimiter } from "@/server/rate-limit";
+import { RateLimiterUnavailableError, rateLimiter } from "@/server/rate-limit";
 
 /** Uniform minimum latency so response time leaks nothing about the lookup outcome. */
 const MIN_RESPONSE_MS = 250;
@@ -103,6 +103,11 @@ export async function POST(request: Request): Promise<Response> {
     });
     return respond(startedAt, result, 200);
   } catch (error) {
+    if (error instanceof RateLimiterUnavailableError) {
+      // Infrastructure outage, not abuse: 503 with the generic body, never a "wait a minute" 429.
+      logger.warn("lookup.unavailable", { requestId, reason: error.reason });
+      return respond(startedAt, { status: "error" }, 503);
+    }
     logger.error("lookup.failed", {
       requestId,
       errorName: error instanceof Error ? error.name : "unknown",
