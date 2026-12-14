@@ -8,16 +8,26 @@ type ScriptReply = (call: ScriptCall) => Promise<unknown>;
 /**
  * Minimal Redis double that records every script call. The installed @upstash/ratelimit
  * sliding window calls `evalsha(hash, [currentKey, previousKey], [tokens, now, windowMs, increment])`
- * and retries with `eval(script, keys, args)` only when the error mentions NOSCRIPT.
+ * and retries with `eval(script, keys, args)` only when the error mentions NOSCRIPT. Since 2.2.4 it
+ * takes that EVALSHA path only when `redis.client.baseUrl` is an Upstash host (production always is);
+ * any other host goes straight to EVAL.
  */
-function fakeRedis(evalsha: ScriptReply, evalScript: ScriptReply = evalsha): { redis: Redis; calls: ScriptCall[] } {
+function fakeRedis(
+  evalsha: ScriptReply,
+  evalScript: ScriptReply = evalsha,
+  baseUrl = "https://example-db.upstash.io",
+): { redis: Redis; calls: ScriptCall[] } {
   const calls: ScriptCall[] = [];
   const record = (command: ScriptCall["command"], reply: ScriptReply) => (script: string, keys: string[], args: unknown[]) => {
     const call = { command, script, keys, args };
     calls.push(call);
     return reply(call);
   };
-  const redis = { evalsha: record("evalsha", evalsha), eval: record("eval", evalScript) } as unknown as Redis;
+  const redis = {
+    client: { baseUrl },
+    evalsha: record("evalsha", evalsha),
+    eval: record("eval", evalScript),
+  } as unknown as Redis;
   return { redis, calls };
 }
 
@@ -72,6 +82,15 @@ describe("UpstashRateLimiter", () => {
     expect(script.args).toEqual(sha.args);
     expect(script.keys[0].startsWith("rl:lookup:")).toBe(true);
     expect(script.args[0]).toBe(3);
+  });
+
+  it("keeps the ACL prefix and token limit on the direct EVAL path used for non-Upstash hosts", async () => {
+    const { redis, calls } = fakeRedis(async () => [4, 5], undefined, "https://redis.internal.example");
+    expect(await new UpstashRateLimiter(redis, 5).allow(nextKey())).toBe(true);
+
+    expect(calls.map((c) => c.command)).toEqual(["eval"]);
+    for (const redisKey of calls[0].keys) expect(redisKey.startsWith("rl:lookup:")).toBe(true);
+    expect(calls[0].args[0]).toBe(5);
   });
 
   it("fails closed as unavailable when Redis does not answer before the timeout", async () => {
