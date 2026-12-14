@@ -255,47 +255,62 @@ describe("POST /api/lookup", () => {
       vi.doUnmock("@/server/rate-limit");
     });
 
-    /** Route wired to the real UpstashRateLimiter over a Redis double whose `evalsha` behaves as given. */
-    async function loadRouteWithRedis(evalsha: () => Promise<unknown>): Promise<PostHandler> {
+    /**
+     * Route wired to the real UpstashRateLimiter over a Redis double whose script call (EVAL or
+     * EVALSHA) behaves as given. @upstash/ratelimit 2.2.4 (`safeEval`) uses EVALSHA with a NOSCRIPT
+     * fallback to EVAL only when `redis.client.baseUrl` is an Upstash host, and EVAL otherwise. This
+     * double has no `client.baseUrl`, so the test exercises the direct EVAL path; `evalsha` gets the
+     * same reply only so a change of path in the library cannot silently alter the outcome.
+     * The EVALSHA path itself is covered in tests/rate-limit.test.ts.
+     */
+    async function loadRouteWithRedis(scriptCall: () => Promise<unknown>): Promise<PostHandler> {
       vi.doMock("@/server/rate-limit", async (importOriginal) => {
         const actual = await importOriginal<typeof import("@/server/rate-limit")>();
-        const redis = { evalsha, eval: evalsha } as unknown as Redis;
+        const redis = { eval: scriptCall, evalsha: scriptCall } as unknown as Redis;
         const limiter = new actual.UpstashRateLimiter(redis, 3, 20);
         return { ...actual, rateLimiter: () => limiter };
       });
       return loadRoute();
     }
 
-    async function outageResponse(evalsha: () => Promise<unknown>) {
-      POST = await loadRouteWithRedis(evalsha);
+    async function outageResponse(scriptCall: () => Promise<unknown>) {
+      POST = await loadRouteWithRedis(scriptCall);
       const lines: string[] = [];
       vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
       vi.spyOn(console, "error").mockImplementation((line: unknown) => void lines.push(String(line)));
       const startedAt = performance.now();
       const response = await POST(request(lookup(LUCIA), "192.0.2.66"));
-      return { response, elapsed: performance.now() - startedAt, lines };
+      const events = lines.map((l) => JSON.parse(l) as { event: string; reason?: string });
+      return { response, elapsed: performance.now() - startedAt, lines, events };
     }
 
     it("answers 503 error (not 429, not 200) when the limiter times out", async () => {
-      const { response, elapsed, lines } = await outageResponse(() => new Promise<never>(() => undefined));
+      const { response, elapsed, lines, events } = await outageResponse(() => new Promise<never>(() => undefined));
       expect(response.status).toBe(503);
       expect(await response.json()).toStrictEqual({ status: "error" });
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(elapsed).toBeGreaterThanOrEqual(MIN_RESPONSE_MS - 5);
-      const events = lines.map((l) => (JSON.parse(l) as { event: string }).event);
-      expect(events).toContain("lookup.unavailable");
-      expect(events).not.toContain("lookup.rate_limited");
+      const unavailable = events.filter((e) => e.event === "lookup.unavailable");
+      expect(unavailable).toHaveLength(1);
+      expect(unavailable[0]).toMatchObject({ event: "lookup.unavailable", reason: "timeout" });
+      expect(events.map((e) => e.event)).not.toContain("lookup.rate_limited");
+      expect(events.map((e) => e.event)).not.toContain("lookup.failed");
       expect(lines.join("\n")).not.toContain("192.0.2.66");
     });
 
     it("answers an error status (not 429, not 200) when Redis rejects the limiter call", async () => {
-      const { response, lines } = await outageResponse(async () => {
-        throw new Error("NOPERM this user has no permissions to run the 'evalsha' command");
+      const { response, lines, events } = await outageResponse(async () => {
+        throw new Error("NOPERM this user has no permissions to run the 'eval' command");
       });
       expect(response.status).not.toBe(200);
       expect(response.status).not.toBe(429);
       expect(response.status).toBe(503);
       expect(await response.json()).toStrictEqual({ status: "error" });
+      const unavailable = events.filter((e) => e.event === "lookup.unavailable");
+      expect(unavailable).toHaveLength(1);
+      expect(unavailable[0]).toMatchObject({ event: "lookup.unavailable", reason: "error" });
+      expect(events.map((e) => e.event)).not.toContain("lookup.rate_limited");
+      expect(events.map((e) => e.event)).not.toContain("lookup.failed");
       expect(lines.join("\n")).not.toContain("192.0.2.66");
     });
   });

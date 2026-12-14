@@ -90,3 +90,12 @@
 - TypeScript 7 (Dependabot #3) no adoptado: typescript-eslint 8.75.0 admite `typescript` <6.1.0.
 - Producción (2026-12-14): 700 `POST /api/lookup` desde un cliente, cada una con `X-Forwarded-For`/`X-Real-IP`/`X-Vercel-Forwarded-For` falsificados distintos → 91 × 200 y 609 × 429. Vercel ignora esas cabeceras del cliente y el limitador usa la IP real (SEC-002 confirmado no explotable). Límite en producción: 120/min.
 - Verificado: 115 tests, lint, typecheck y build en verde.
+- Retirar `overrides["@vercel/routing-utils"]["path-to-regexp"]` cuando `@vercel/config` publique un `@vercel/routing-utils` cuyo `path-to-regexp` sea >= 6.2.2 (comprobar con `npm ls path-to-regexp`).
+- Revisión de cambios AURA 2026-12-14 (`c7b2f3a..2bc6913`) → *Approve with comments*; CHG-001..004 cerrados en `chore/close-aura-review`:
+  - CHG-001: los tests de 503 de la ruta comprueban el `reason` registrado (`timeout`/`error`) y que no hay `lookup.failed`; el doble sin `client.baseUrl` ejercita la ruta `EVAL` directa (comentario corregido).
+  - CHG-003: `RATE_LIMIT_TIMEOUT_MS` (2 s) exportado y probado por comportamiento con temporizadores falsos; `rateLimiter()` devuelve `UpstashRateLimiter` con `SEATING_STORE=redis` y el limitador en memoria en otro caso.
+  - CHG-004: `@upstash/ratelimit` fijado a `~2.2.4`, porque el cierre ante fallos depende de `reason === "timeout"`.
+  - CHG-002: condición de retirada del `override` (punto anterior).
+- Riesgo aceptado: el cierre ante fallos del limitador es deliberado. Una caída de Upstash bloquea las consultas (503) en lugar de dejarlas sin límite.
+- Dependabot: se ignoran `eslint` >= 10 y `typescript` >= 7 hasta que sus plugins los admitan (ver `.github/dependabot.yml`).
+- Verificado: 119 tests, lint, typecheck y build en verde; `npm audit`: 0 vulnerabilidades.

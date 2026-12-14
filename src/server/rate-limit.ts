@@ -8,7 +8,7 @@ import { logger } from "./logger";
  * After this, `limit()` resolves instead of waiting for Redis. Redis runs in the
  * same region as the functions (fra1), so a healthy call is far below 2 s.
  */
-const RATE_LIMIT_TIMEOUT_MS = 2_000;
+export const RATE_LIMIT_TIMEOUT_MS = 2_000;
 
 /**
  * The limiter could not decide (Redis timed out or rejected the call). Distinct
@@ -58,6 +58,8 @@ export class UpstashRateLimiter implements RateLimiter {
     }
     // On timeout the library resolves `success: true` without counting the request.
     // Fail closed: an unreachable limiter must not leave the lookup unthrottled.
+    // This relies on the library's `reason === "timeout"` contract, which is why
+    // @upstash/ratelimit is pinned to ~2.2.4 in package.json (checked by tests/rate-limit.test.ts).
     if (result.reason === "timeout") {
       logger.warn("rate_limit.unavailable", { reason: "timeout" });
       throw new RateLimiterUnavailableError("timeout");
@@ -67,7 +69,7 @@ export class UpstashRateLimiter implements RateLimiter {
 }
 
 /** Local development only: fixed window per process. */
-class MemoryRateLimiter implements RateLimiter {
+export class MemoryRateLimiter implements RateLimiter {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
 
   constructor(private readonly perMinute: number) {}
