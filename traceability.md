@@ -82,3 +82,11 @@
 - CHG-008: evento `lookup.body_too_large` (warn, solo `requestId` y `limitBytes`); la respuesta sigue siendo el `not_found` uniforme con el relleno de `MIN_RESPONSE_MS`.
 - Verificado: 114 tests, lint y typecheck en verde.
 - Dependabot: `next`/`eslint-config-next` 16.4.5 (exactos) y lockfile con `cross-spawn` 7.1.2 y `minimatch` 11.0.13/3.1.5; `npm audit --omit=dev` sin vulnerabilidades. Quedan 4 *high* solo en dev vía `@vercel/config` (`zod` anidado y `path-to-regexp`), pendientes porque exigen subir esa dependencia.
+
+## 2026-12-14 — Actualización de dependencias (sustituye a Dependabot #14 y #4)
+- Minor/patch (#14): `next`/`eslint-config-next` 16.4.6 y `react`/`react-dom` 19.3.1 (exactos); `@upstash/ratelimit` 2.2.4, `@upstash/redis` 1.41.1, vitest 5.1.2, Tailwind 4.3.5, shadcn 4.24.1 y tipos. `@upstash/ratelimit` 2.2.4 solo usa `EVALSHA` (con fallback `NOSCRIPT` → `EVAL`) si `redis.client.baseUrl` es un host de Upstash; en otro caso llama a `EVAL` directamente. El doble del test expone una URL de Upstash (la ruta de producción) y un test nuevo cubre la ruta `EVAL` directa con el mismo prefijo y límite.
+- ESLint 10 (#4) no adoptado: `eslint-plugin-import`, `-jsx-a11y` y `-react` (vía `eslint-config-next` 16.4.6) declaran `eslint` hasta ^9 (`npm ls` → `ELSPROBLEMS invalid: eslint@10.17.0`). No se fuerzan los peers.
+- `@vercel/config` 0.16 + `overrides` `@vercel/routing-utils` → `path-to-regexp` 6.3.0: resuelve GHSA-mrhx-c7xc-m3w5 (`zod` anidado) y GHSA-9wv6-86v2-598j. `npm audit` completo: 0 vulnerabilidades.
+- TypeScript 7 (Dependabot #3) no adoptado: typescript-eslint 8.75.0 admite `typescript` <6.1.0.
+- Producción (2026-12-14): 700 `POST /api/lookup` desde un cliente, cada una con `X-Forwarded-For`/`X-Real-IP`/`X-Vercel-Forwarded-For` falsificados distintos → 91 × 200 y 609 × 429. Vercel ignora esas cabeceras del cliente y el limitador usa la IP real (SEC-002 confirmado no explotable). Límite en producción: 120/min.
+- Verificado: 115 tests, lint, typecheck y build en verde.
