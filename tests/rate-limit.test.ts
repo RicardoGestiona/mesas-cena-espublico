@@ -1,6 +1,7 @@
 import type { Redis } from "@upstash/redis";
-import { describe, expect, it, vi } from "vitest";
-import { RateLimiterUnavailableError, UpstashRateLimiter } from "@/server/rate-limit";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RATE_LIMIT_TIMEOUT_MS, RateLimiterUnavailableError, UpstashRateLimiter } from "@/server/rate-limit";
+import { TEST_DOMAINS, TEST_PEPPER } from "./helpers";
 
 type ScriptCall = { command: "evalsha" | "eval"; script: string; keys: string[]; args: unknown[] };
 type ScriptReply = (call: ScriptCall) => Promise<unknown>;
@@ -124,5 +125,66 @@ describe("UpstashRateLimiter", () => {
     expect(output).not.toContain("192.0.2.77");
     expect(output).not.toContain("192.0.2.78");
     expect(output).not.toContain("NOPERM");
+  });
+
+  describe("default timeout", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("is 2 s", () => {
+      expect(RATE_LIMIT_TIMEOUT_MS).toBe(2_000);
+    });
+
+    it("applies RATE_LIMIT_TIMEOUT_MS when no timeout is passed", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const limiter = new UpstashRateLimiter(fakeRedis(hang).redis, 3);
+      let settled: unknown;
+      const outcome = limiter.allow(nextKey()).then(
+        (allowed) => (settled = { allowed }),
+        (error: unknown) => (settled = error),
+      );
+
+      await vi.advanceTimersByTimeAsync(RATE_LIMIT_TIMEOUT_MS - 1);
+      expect(settled).toBeUndefined(); // still waiting on Redis one tick before the default
+      await vi.advanceTimersByTimeAsync(1);
+      await outcome;
+      expect(settled).toBeInstanceOf(RateLimiterUnavailableError);
+      expect(settled).toMatchObject({ reason: "timeout" });
+    });
+  });
+});
+
+describe("rateLimiter() factory", () => {
+  /** Fresh module graph so the serverEnv() and rateLimiter() singletons are rebuilt from these vars. */
+  async function loadFactory(env: Record<string, string>) {
+    vi.stubEnv("EMAIL_HMAC_PEPPER", TEST_PEPPER);
+    vi.stubEnv("ALLOWED_EMAIL_DOMAINS", TEST_DOMAINS.join(","));
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    vi.resetModules();
+    return import("@/server/rate-limit");
+  }
+
+  it("wires the Upstash limiter when SEATING_STORE=redis with valid runtime credentials", async () => {
+    const mod = await loadFactory({
+      SEATING_STORE: "redis",
+      RUNTIME_REDIS_URL: "https://example-db.upstash.io",
+      RUNTIME_REDIS_SEATING_TOKEN: "seating-token-value",
+      RUNTIME_REDIS_RATELIMIT_TOKEN: "ratelimit-token-value",
+    });
+    const limiter = mod.rateLimiter();
+    expect(limiter).toBeInstanceOf(mod.UpstashRateLimiter);
+    expect(limiter).not.toBeInstanceOf(mod.MemoryRateLimiter);
+    expect(mod.rateLimiter()).toBe(limiter); // singleton
+  });
+
+  it("wires the in-memory limiter when SEATING_STORE=memory", async () => {
+    const mod = await loadFactory({ SEATING_STORE: "memory", RATE_LIMIT_PER_MINUTE: "2" });
+    const limiter = mod.rateLimiter();
+    expect(limiter).toBeInstanceOf(mod.MemoryRateLimiter);
+    expect(limiter).not.toBeInstanceOf(mod.UpstashRateLimiter);
+    const key = nextKey();
+    expect([await limiter.allow(key), await limiter.allow(key), await limiter.allow(key)]).toEqual([true, true, false]);
   });
 });

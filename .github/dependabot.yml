@@ -12,6 +12,12 @@ updates:
       # Types track the runtime (Node 24 on Vercel): bump the major together with the runtime.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # eslint-config-next plugins (import, jsx-a11y, react) declare eslint up to ^9: drop once they accept eslint 10.
+      - dependency-name: "eslint"
+        versions: [">=10"]
+      # typescript-eslint 8.75 supports typescript <6.1.0: drop once typescript-eslint supports TypeScript 7.
+      - dependency-name: "typescript"
+        versions: [">=7"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
