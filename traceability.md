@@ -81,3 +81,4 @@
 - CHG-007: ya cubierto en 34a54b8 (ruta con `UpstashRateLimiter` real sobre un Redis colgado y timeout corto → 503 `{status:"error"}`).
 - CHG-008: evento `lookup.body_too_large` (warn, solo `requestId` y `limitBytes`); la respuesta sigue siendo el `not_found` uniforme con el relleno de `MIN_RESPONSE_MS`.
 - Verificado: 114 tests, lint y typecheck en verde.
+- Dependabot: `next`/`eslint-config-next` 16.4.5 (exactos) y lockfile con `cross-spawn` 7.1.2 y `minimatch` 11.0.13/3.1.5; `npm audit --omit=dev` sin vulnerabilidades. Quedan 4 *high* solo en dev vía `@vercel/config` (`zod` anidado y `path-to-regexp`), pendientes porque exigen subir esa dependencia.
