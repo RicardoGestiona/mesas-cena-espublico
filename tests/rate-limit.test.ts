@@ -2,9 +2,23 @@ import type { Redis } from "@upstash/redis";
 import { describe, expect, it, vi } from "vitest";
 import { RateLimiterUnavailableError, UpstashRateLimiter } from "@/server/rate-limit";
 
-/** Minimal Redis double: the sliding-window limiter only calls `evalsha` (`eval` on NOSCRIPT). */
-function fakeRedis(evalsha: () => Promise<unknown>): Redis {
-  return { evalsha, eval: evalsha } as unknown as Redis;
+type ScriptCall = { command: "evalsha" | "eval"; script: string; keys: string[]; args: unknown[] };
+type ScriptReply = (call: ScriptCall) => Promise<unknown>;
+
+/**
+ * Minimal Redis double that records every script call. The installed @upstash/ratelimit
+ * sliding window calls `evalsha(hash, [currentKey, previousKey], [tokens, now, windowMs, increment])`
+ * and retries with `eval(script, keys, args)` only when the error mentions NOSCRIPT.
+ */
+function fakeRedis(evalsha: ScriptReply, evalScript: ScriptReply = evalsha): { redis: Redis; calls: ScriptCall[] } {
+  const calls: ScriptCall[] = [];
+  const record = (command: ScriptCall["command"], reply: ScriptReply) => (script: string, keys: string[], args: unknown[]) => {
+    const call = { command, script, keys, args };
+    calls.push(call);
+    return reply(call);
+  };
+  const redis = { evalsha: record("evalsha", evalsha), eval: record("eval", evalScript) } as unknown as Redis;
+  return { redis, calls };
 }
 
 const hang = () => new Promise<never>(() => undefined);
@@ -18,18 +32,51 @@ const nextKey = () => `client-${++keyCounter}`;
 describe("UpstashRateLimiter", () => {
   it("allows while the sliding window has tokens left", async () => {
     // Lua reply: [remainingTokens, effectiveLimit].
-    const limiter = new UpstashRateLimiter(fakeRedis(async () => [2, 3]), 3);
+    const limiter = new UpstashRateLimiter(fakeRedis(async () => [2, 3]).redis, 3);
     expect(await limiter.allow(nextKey())).toBe(true);
   });
 
   it("denies when the sliding window is exhausted", async () => {
-    const limiter = new UpstashRateLimiter(fakeRedis(async () => [-1, 3]), 3);
+    const limiter = new UpstashRateLimiter(fakeRedis(async () => [-1, 3]).redis, 3);
     expect(await limiter.allow(nextKey())).toBe(false);
+  });
+
+  it("scopes keys to the ACL prefix and passes perMinute as the token limit", async () => {
+    const { redis, calls } = fakeRedis(async () => [6, 7]);
+    const key = nextKey();
+    expect(await new UpstashRateLimiter(redis, 7).allow(key)).toBe(true);
+
+    expect(calls).toHaveLength(1);
+    const [call] = calls;
+    expect(call.command).toBe("evalsha");
+    // The `mesas-ratelimit` ACL user only matches ~rl:lookup:*; any other prefix gets NOPERM in production.
+    expect(call.keys.length).toBeGreaterThan(0);
+    for (const redisKey of call.keys) expect(redisKey.startsWith("rl:lookup:")).toBe(true);
+    expect(call.keys[0]).toContain(key);
+    expect(call.args[0]).toBe(7);
+  });
+
+  it("falls back to EVAL with the same keys and args when EVALSHA answers NOSCRIPT", async () => {
+    const { redis, calls } = fakeRedis(
+      async () => {
+        throw new Error("NOSCRIPT No matching script. Please use EVAL.");
+      },
+      async () => [2, 3],
+    );
+    expect(await new UpstashRateLimiter(redis, 3).allow(nextKey())).toBe(true);
+
+    expect(calls.map((c) => c.command)).toEqual(["evalsha", "eval"]);
+    const [sha, script] = calls;
+    expect(script.script).not.toBe(sha.script); // full Lua source, not the hash
+    expect(script.keys).toEqual(sha.keys);
+    expect(script.args).toEqual(sha.args);
+    expect(script.keys[0].startsWith("rl:lookup:")).toBe(true);
+    expect(script.args[0]).toBe(3);
   });
 
   it("fails closed as unavailable when Redis does not answer before the timeout", async () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const limiter = new UpstashRateLimiter(fakeRedis(hang), 3, 20);
+    const limiter = new UpstashRateLimiter(fakeRedis(hang).redis, 3, 20);
     const outcome = limiter.allow(nextKey());
     await expect(outcome).rejects.toBeInstanceOf(RateLimiterUnavailableError);
     await expect(outcome).rejects.toMatchObject({ reason: "timeout" });
@@ -37,7 +84,7 @@ describe("UpstashRateLimiter", () => {
 
   it("fails closed as unavailable when Redis rejects the call (e.g. NOPERM)", async () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const limiter = new UpstashRateLimiter(fakeRedis(reject), 3);
+    const limiter = new UpstashRateLimiter(fakeRedis(reject).redis, 3);
     const outcome = limiter.allow(nextKey());
     // Never resolves to `true`: a Redis error must not let the request through.
     await expect(outcome).rejects.toBeInstanceOf(RateLimiterUnavailableError);
@@ -47,8 +94,8 @@ describe("UpstashRateLimiter", () => {
   it("logs the outage without the client key or the Redis error message", async () => {
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
-    await expect(new UpstashRateLimiter(fakeRedis(hang), 3, 20).allow("192.0.2.77")).rejects.toThrow();
-    await expect(new UpstashRateLimiter(fakeRedis(reject), 3).allow("192.0.2.78")).rejects.toThrow();
+    await expect(new UpstashRateLimiter(fakeRedis(hang).redis, 3, 20).allow("192.0.2.77")).rejects.toThrow();
+    await expect(new UpstashRateLimiter(fakeRedis(reject).redis, 3).allow("192.0.2.78")).rejects.toThrow();
     const events = lines.map((l) => JSON.parse(l) as { event: string; reason?: string });
     expect(events.filter((e) => e.event === "rate_limit.unavailable").map((e) => e.reason)).toEqual([
       "timeout",

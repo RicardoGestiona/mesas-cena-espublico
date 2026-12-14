@@ -1,13 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { ConfigError } from "@/server/env";
 import { logger } from "@/server/logger";
-import { LookupRequestSchema } from "@/lib/lookup-request";
+import { LookupRequestSchema, MAX_BODY_BYTES, MIN_RESPONSE_MS } from "@/lib/lookup-request";
 import { lookupTable, type LookupResult } from "@/server/lookup";
 import { RateLimiterUnavailableError, rateLimiter } from "@/server/rate-limit";
-
-/** Uniform minimum latency so response time leaks nothing about the lookup outcome. */
-const MIN_RESPONSE_MS = 250;
-const MAX_BODY_BYTES = 1024;
 
 type ApiBody = LookupResult | { status: "rate_limited" } | { status: "error" };
 
@@ -85,7 +81,10 @@ export async function POST(request: Request): Promise<Response> {
 
     const raw = await readCappedBody(request);
     let json: unknown = null;
-    if (raw !== null) {
+    if (raw === null) {
+      // Observability only: the response stays the uniform `not_found`. Never log the body itself.
+      logger.warn("lookup.body_too_large", { requestId, limitBytes: MAX_BODY_BYTES });
+    } else {
       try {
         json = JSON.parse(raw);
       } catch {

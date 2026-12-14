@@ -73,3 +73,12 @@
 - SEC-004: el cuerpo de `/api/lookup` se lee por streaming con tope `MAX_BODY_BYTES` antes de acumularlo; un `Content-Length` excesivo se rechaza sin leer y el stream se cancela al superar el tope. Respuesta: el `not_found` uniforme.
 - SEC-002: sin cambio de código; Vercel sobrescribe `X-Forwarded-For`, así que la clave por IP no es falsificable. Comentario actualizado.
 - Verificado: 106 tests, lint y typecheck en verde.
+
+## 2026-12-14 — Seguimiento de la revisión AURA y dependencias
+- CHG-003: `MAX_BODY_BYTES` y `MIN_RESPONSE_MS` pasan a `src/lib/lookup-request.ts`; la ruta y los tests los importan (la ruta solo exporta el handler).
+- CHG-004/CHG-005: tests del tope en bytes UTF-8 (no caracteres UTF-16), de un carácter de 2 bytes partido entre dos chunks y de `Content-Length` malformado o infradeclarado (`abc`, `-1`, `10`) sobre un stream infinito. Verificado por mutación: volver a contar caracteres o quitar `{ stream: true }` rompe los tests.
+- CHG-006: el doble de Redis registra `(script, keys, args)`; se comprueba el prefijo `rl:lookup:` (ACL), que `args[0]` = `perMinute` (orden real de `@upstash/ratelimit`) y el fallback `NOSCRIPT` → `EVAL`.
+- CHG-007: ya cubierto en 34a54b8 (ruta con `UpstashRateLimiter` real sobre un Redis colgado y timeout corto → 503 `{status:"error"}`).
+- CHG-008: evento `lookup.body_too_large` (warn, solo `requestId` y `limitBytes`); la respuesta sigue siendo el `not_found` uniforme con el relleno de `MIN_RESPONSE_MS`.
+- Verificado: 114 tests, lint y typecheck en verde.
+- Dependabot: `next`/`eslint-config-next` 16.4.5 (exactos) y lockfile con `cross-spawn` 7.1.2 y `minimatch` 11.0.13/3.1.5; `npm audit --omit=dev` sin vulnerabilidades. Quedan 4 *high* solo en dev vía `@vercel/config` (`zod` anidado y `path-to-regexp`), pendientes porque exigen subir esa dependencia.

@@ -1,9 +1,9 @@
 import type { Redis } from "@upstash/redis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_BODY_BYTES, MIN_RESPONSE_MS } from "@/lib/lookup-request";
 import { hmacEmail } from "@/server/crypto";
 import { TEST_DOMAINS, TEST_PEPPER, writeHashedSeating } from "./helpers";
 
-const MIN_RESPONSE_MS = 250;
 const LUCIA = "lucia.garcia@nexodigital.example";
 let ipCounter = 0;
 
@@ -93,8 +93,24 @@ describe("POST /api/lookup", () => {
   });
 
   describe("request body cap (MAX_BODY_BYTES)", () => {
-    const MAX_BODY_BYTES = 1024;
     const NOT_FOUND = `200:${json({ status: "not_found" })}`;
+    const utf8 = (text: string) => new TextEncoder().encode(text);
+
+    /** Request whose body arrives as exactly these chunks, in order. */
+    function chunkedRequest(chunks: Uint8Array[]): Request {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      });
+      return new Request("http://localhost/api/lookup", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `10.2.0.${++ipCounter}` },
+        body,
+        duplex: "half",
+      } as RequestInit);
+    }
 
     /** Streamed body that records how much of it the handler consumed. */
     function streamedRequest(chunk: string, headers: Record<string, string> = {}) {
@@ -145,6 +161,64 @@ describe("POST /api/lookup", () => {
       expect(await outcome(await POST(req))).toBe(NOT_FOUND);
       expect(stats.cancelled).toBe(true);
       expect(stats.pulls).toBeLessThanOrEqual(Math.ceil(MAX_BODY_BYTES / 512) + 1);
+    });
+
+    it.each(["abc", "-1", "10"])(
+      "falls back to the streaming cap when Content-Length is %j (malformed or under-declared)",
+      async (contentLength) => {
+        const { req, stats } = streamedRequest("x".repeat(512), { "content-length": contentLength });
+        expect(await outcome(await POST(req))).toBe(NOT_FOUND);
+        expect(stats.cancelled).toBe(true);
+        expect(stats.pulls).toBeLessThanOrEqual(Math.ceil(MAX_BODY_BYTES / 512) + 1);
+      },
+    );
+
+    it("counts the cap in UTF-8 bytes, not in UTF-16 characters", async () => {
+      // Each "é" is 1 UTF-16 unit but 2 UTF-8 bytes; unknown keys are ignored by the schema.
+      const withPad = (chars: number) => json({ email: LUCIA, privacyNoticeAccepted: true, pad: "é".repeat(chars) });
+      const chars = MAX_BODY_BYTES - withPad(0).length;
+      const body = withPad(chars);
+      expect(body.length).toBe(MAX_BODY_BYTES);
+      expect(utf8(body).byteLength).toBeGreaterThan(MAX_BODY_BYTES);
+
+      expect(await outcome(await POST(request(body)))).toBe(NOT_FOUND);
+      // Control: the same shape within the byte cap is a valid lookup.
+      const underCap = await POST(request(withPad(Math.floor(chars / 2) - 1)));
+      expect(await underCap.json()).toStrictEqual({ status: "found", table: 7, tablemates: [] });
+    });
+
+    it("decodes a multi-byte character split across two chunks", async () => {
+      // U+00AA (2 UTF-8 bytes) folds to "a" under NFKC, so the lookup only matches if it is decoded intact.
+      const bytes = utf8(lookup(LUCIA.replace("lucia", "luciª")));
+      const split = bytes.indexOf(0xc2) + 1;
+      expect(bytes[split]).toBe(0xaa);
+
+      const response = await POST(chunkedRequest([bytes.slice(0, split), bytes.slice(split)]));
+      expect(await response.json()).toStrictEqual({ status: "found", table: 7, tablemates: [] });
+    });
+
+    it("logs an oversized body as lookup.body_too_large without changing the response", async () => {
+      const lines: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
+      vi.spyOn(console, "error").mockImplementation((line: unknown) => void lines.push(String(line)));
+
+      const startedAt = performance.now();
+      const oversized = await POST(request(paddedLookup(MAX_BODY_BYTES + 1), "192.0.2.88"));
+      const elapsed = performance.now() - startedAt;
+      const miss = await POST(request(lookup("nadie@nexodigital.example")));
+
+      expect(await outcome(oversized)).toBe(NOT_FOUND);
+      expect(await outcome(miss)).toBe(NOT_FOUND);
+      expect(oversized.headers.get("cache-control")).toBe("no-store");
+      expect(elapsed).toBeGreaterThanOrEqual(MIN_RESPONSE_MS - 5);
+
+      const events = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const tooLarge = events.filter((e) => e.event === "lookup.body_too_large");
+      expect(tooLarge).toHaveLength(1); // only the oversized request, never the ordinary miss
+      expect(tooLarge[0]).toMatchObject({ level: "warn", limitBytes: MAX_BODY_BYTES });
+      expect(Object.keys(tooLarge[0]).sort()).toEqual(["event", "level", "limitBytes", "requestId", "ts"]);
+      const output = lines.join("\n");
+      for (const secret of [LUCIA, "lucia", "nadie", "192.0.2.88"]) expect(output).not.toContain(secret);
     });
   });
 
