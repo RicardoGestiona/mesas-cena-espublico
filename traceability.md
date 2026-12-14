@@ -66,3 +66,10 @@
 - El parser acepta el CSV de Excel en español: `;` o `,` detectado por la cabecera, comillas RFC 4180 y filas vacías `;;;;`. Rechaza ficheros que no son UTF-8 (`U+FFFD`), que antes habrían publicado nombres corruptos sin dar error.
 - `--dry-run` (`validateSeating`) lista todos los errores (línea + regla, sin valores) sin escribir en ningún almacén. Verificado con los 500 sintéticos: 500/50 sin errores; con `;`, comillas y un email roto → 1 error y exit 1.
 - Diseño y plan en `docs/superpowers/`.
+
+## 2026-12-13 — Endurecimiento de seguridad (informe AURA)
+- SEC-003: el limitador falla cerrado si `@upstash/ratelimit` agota el `timeout` (la librería devuelve `success: true` sin contar).
+- CHG-001/CHG-002 (revisión AURA del cambio): «no disponible» se distingue de «limitado». `allow()` lanza `RateLimiterUnavailableError` (`timeout` o `error`, p. ej. `NOPERM`) y la ruta responde 503 `{status:"error"}`, con el relleno de `MIN_RESPONSE_MS`, en vez del 429 que invitaba a reintentar. Nunca deja pasar la petición. Timeout de 2 s (Redis en fra1). Logs `rate_limit.unavailable` y `lookup.unavailable`, solo con el nombre del error. Tests de rechazo de Redis y de la ruta con timeout o error.
+- SEC-004: el cuerpo de `/api/lookup` se lee por streaming con tope `MAX_BODY_BYTES` antes de acumularlo; un `Content-Length` excesivo se rechaza sin leer y el stream se cancela al superar el tope. Respuesta: el `not_found` uniforme.
+- SEC-002: sin cambio de código; Vercel sobrescribe `X-Forwarded-For`, así que la clave por IP no es falsificable. Comentario actualizado.
+- Verificado: 106 tests, lint y typecheck en verde.

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Redis } from "@upstash/redis";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hmacEmail } from "@/server/crypto";
 import { TEST_DOMAINS, TEST_PEPPER, writeHashedSeating } from "./helpers";
 
@@ -91,6 +92,62 @@ describe("POST /api/lookup", () => {
     expect(other.status).toBe(200);
   });
 
+  describe("request body cap (MAX_BODY_BYTES)", () => {
+    const MAX_BODY_BYTES = 1024;
+    const NOT_FOUND = `200:${json({ status: "not_found" })}`;
+
+    /** Streamed body that records how much of it the handler consumed. */
+    function streamedRequest(chunk: string, headers: Record<string, string> = {}) {
+      const stats = { pulls: 0, cancelled: false };
+      const bytes = new TextEncoder().encode(chunk);
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            stats.pulls += 1;
+            controller.enqueue(bytes); // endless: only the handler's cap stops it
+          },
+          cancel() {
+            stats.cancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const req = new Request("http://localhost/api/lookup", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `10.1.0.${++ipCounter}`, ...headers },
+        body,
+        duplex: "half",
+      } as RequestInit);
+      return { req, stats };
+    }
+
+    const outcome = async (response: Response) => `${response.status}:${await response.text()}`;
+    /** Valid lookup padded with trailing JSON whitespace to exactly `size` bytes. */
+    const paddedLookup = (size: number) => {
+      const body = lookup(LUCIA);
+      return body + " ".repeat(size - new TextEncoder().encode(body).byteLength);
+    };
+
+    it("accepts a body of exactly the cap and rejects one byte more with the uniform not_found", async () => {
+      const atCap = await POST(request(paddedLookup(MAX_BODY_BYTES)));
+      expect(await atCap.json()).toStrictEqual({ status: "found", table: 7, tablemates: [] });
+      expect(await outcome(await POST(request(paddedLookup(MAX_BODY_BYTES + 1))))).toBe(NOT_FOUND);
+    });
+
+    it("rejects a declared oversized Content-Length without reading the body", async () => {
+      const { req, stats } = streamedRequest("x".repeat(256), { "content-length": String(MAX_BODY_BYTES + 1) });
+      expect(await outcome(await POST(req))).toBe(NOT_FOUND);
+      expect(stats.pulls).toBe(0);
+    });
+
+    it("stops reading an endless body without Content-Length once it crosses the cap", async () => {
+      const { req, stats } = streamedRequest("x".repeat(512));
+      expect(await outcome(await POST(req))).toBe(NOT_FOUND);
+      expect(stats.cancelled).toBe(true);
+      expect(stats.pulls).toBeLessThanOrEqual(Math.ceil(MAX_BODY_BYTES / 512) + 1);
+    });
+  });
+
   it("logs no email, digest or IP", async () => {
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
@@ -117,6 +174,56 @@ describe("POST /api/lookup", () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toStrictEqual({ status: "error" });
     expect(errors.join("\n")).not.toContain("/nonexistent");
+  });
+
+  describe("rate limiter outage", () => {
+    afterEach(() => {
+      vi.doUnmock("@/server/rate-limit");
+    });
+
+    /** Route wired to the real UpstashRateLimiter over a Redis double whose `evalsha` behaves as given. */
+    async function loadRouteWithRedis(evalsha: () => Promise<unknown>): Promise<PostHandler> {
+      vi.doMock("@/server/rate-limit", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("@/server/rate-limit")>();
+        const redis = { evalsha, eval: evalsha } as unknown as Redis;
+        const limiter = new actual.UpstashRateLimiter(redis, 3, 20);
+        return { ...actual, rateLimiter: () => limiter };
+      });
+      return loadRoute();
+    }
+
+    async function outageResponse(evalsha: () => Promise<unknown>) {
+      POST = await loadRouteWithRedis(evalsha);
+      const lines: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
+      vi.spyOn(console, "error").mockImplementation((line: unknown) => void lines.push(String(line)));
+      const startedAt = performance.now();
+      const response = await POST(request(lookup(LUCIA), "192.0.2.66"));
+      return { response, elapsed: performance.now() - startedAt, lines };
+    }
+
+    it("answers 503 error (not 429, not 200) when the limiter times out", async () => {
+      const { response, elapsed, lines } = await outageResponse(() => new Promise<never>(() => undefined));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toStrictEqual({ status: "error" });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(elapsed).toBeGreaterThanOrEqual(MIN_RESPONSE_MS - 5);
+      const events = lines.map((l) => (JSON.parse(l) as { event: string }).event);
+      expect(events).toContain("lookup.unavailable");
+      expect(events).not.toContain("lookup.rate_limited");
+      expect(lines.join("\n")).not.toContain("192.0.2.66");
+    });
+
+    it("answers an error status (not 429, not 200) when Redis rejects the limiter call", async () => {
+      const { response, lines } = await outageResponse(async () => {
+        throw new Error("NOPERM this user has no permissions to run the 'evalsha' command");
+      });
+      expect(response.status).not.toBe(200);
+      expect(response.status).not.toBe(429);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toStrictEqual({ status: "error" });
+      expect(lines.join("\n")).not.toContain("192.0.2.66");
+    });
   });
 
 
